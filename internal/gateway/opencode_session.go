@@ -3,10 +3,13 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -69,14 +72,12 @@ func openCodeLineage(in http.Header, body []byte) (session, parent string) {
 	return session, ""
 }
 
-// logOpenCodeRefusal writes to magpie's log what went to OpenCode's
-// gateway with a request it refused: where, the names of the headers sent
-// (never a value), and whether x-opencode-session was among them, by its
-// first 8 characters. OpenCode answers a request without one 400
-// "Request is missing x-opencode-session and cannot be routed
-// efficiently" (luci on Discord), and this tells that apart from a
-// session the user's own header pins every conversation to.
-func logOpenCodeRefusal(p provider.Provider, req *http.Request, status int) {
+// logOpenCodeRefusal writes a WARN-level summary to magpie's log when
+// OpenCode's gateway refuses a request (HTTP >= 400): safe request metadata
+// (no keys, proxy creds, prompt text, or tool descriptions), tool-hygiene
+// flags (NBSP / fn_<12-hex>), and a peeked snippet of the reply body so 429s
+// can be diagnosed without enabling MAGPIE_DEBUG.
+func logOpenCodeRefusal(p provider.Provider, req *http.Request, res *http.Response, body []byte) {
 	var names []string
 	for k := range req.Header {
 		names = append(names, strings.ToLower(k))
@@ -84,7 +85,17 @@ func logOpenCodeRefusal(p provider.Provider, req *http.Request, status int) {
 	slices.Sort(names)
 	session := "missing"
 	if v := req.Header.Get("x-opencode-session"); v != "" {
-		session = v[:min(len(v), 8)] + "…"
+		session = v[:min(len(v), 16)] + "…"
+		if len(v) >= 16 && strings.HasPrefix(v, "ses_") {
+			if low, err := strconv.ParseUint(v[13:16], 16, 16); err == nil {
+				cnt := 0xfff - low
+				if cnt == 0 {
+					session += " (cnt=0/fff!)"
+				} else {
+					session += fmt.Sprintf(" (cnt=%d)", cnt)
+				}
+			}
+		}
 		for k, v := range p.Headers {
 			// ${sessionId} in it is each conversation's own
 			if strings.EqualFold(k, "x-opencode-session") && !strings.Contains(v, provider.SessionPlaceholder) && !strings.Contains(v, provider.ThreadPlaceholder) {
@@ -92,8 +103,130 @@ func logOpenCodeRefusal(p provider.Provider, req *http.Request, status int) {
 			}
 		}
 	}
-	log.Printf("opencode: %s answered %d to %s %s%s; x-opencode-session %s; headers sent: %s",
-		p.ID, status, req.Method, req.URL.Host, req.URL.Path, session, strings.Join(names, ", "))
+	proxy := "direct"
+	if raw := strings.TrimSpace(p.Proxy); raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			proxy = u.Host
+		} else {
+			proxy = "configured"
+		}
+	}
+	enc := req.Header.Get("Content-Encoding")
+	if enc == "" {
+		enc = "plain"
+	}
+	ra, cfRay, reqID := "-", "-", "-"
+	reply := "-"
+	if res != nil {
+		if v := strings.TrimSpace(res.Header.Get("Retry-After")); v != "" {
+			ra = v
+		}
+		if v := strings.TrimSpace(res.Header.Get("CF-Ray")); v != "" {
+			cfRay = v
+		}
+		for _, hk := range []string{"X-Request-Id", "Request-Id"} {
+			if v := strings.TrimSpace(res.Header.Get(hk)); v != "" {
+				reqID = v
+				break
+			}
+		}
+		if res.Body != nil {
+			b, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
+			res.Body = readCloser{io.MultiReader(bytes.NewReader(b), res.Body), res.Body}
+			if s := strings.Join(strings.Fields(string(b)), " "); s != "" {
+				reply = clipRunes(s, 300)
+			}
+		}
+	}
+	model, msgs, maxTok, toolInfo := openCodeBodySummary(body)
+	status := 0
+	if res != nil {
+		status = res.StatusCode
+	}
+	log.Printf("opencode: WARN %s answered %d to %s %s%s; model=%s; msgs=%d; max_tok=%d; x-opencode-session=%s; ua=%q; proxy=%s; enc=%s; body=%dB; wire=%dB; retry-after=%s; cf-ray=%s; req-id=%s; tools=%s; headers sent: %s; reply=%s",
+		p.ID, status, req.Method, req.URL.Host, req.URL.Path, model, msgs, maxTok, session, req.Header.Get("User-Agent"), proxy, enc, len(body), req.ContentLength, ra, cfRay, reqID, toolInfo, strings.Join(names, ", "), reply)
+}
+
+// openCodeBodySummary returns safe diagnostics from the uncompressed request
+// JSON (model, message count, output cap, and tool names + hygiene flags)
+// without logging prompt text, tool descriptions, or schemas.
+func openCodeBodySummary(body []byte) (model string, msgs, maxTok int, tools string) {
+	var doc struct {
+		Model               string            `json:"model"`
+		Messages            []json.RawMessage `json:"messages"`
+		Input               []json.RawMessage `json:"input"`
+		MaxCompletionTokens int               `json:"max_completion_tokens"`
+		MaxTokens           int               `json:"max_tokens"`
+		MaxOutputTokens     int               `json:"max_output_tokens"`
+		Tools               []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			Function    *struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"function"`
+		} `json:"tools"`
+	}
+	if len(body) == 0 || json.Unmarshal(body, &doc) != nil {
+		return "-", 0, 0, "unparsed"
+	}
+	model = doc.Model
+	if model == "" {
+		model = "-"
+	}
+	msgs = len(doc.Messages)
+	if msgs == 0 {
+		msgs = len(doc.Input)
+	}
+	switch {
+	case doc.MaxCompletionTokens > 0:
+		maxTok = doc.MaxCompletionTokens
+	case doc.MaxTokens > 0:
+		maxTok = doc.MaxTokens
+	case doc.MaxOutputTokens > 0:
+		maxTok = doc.MaxOutputTokens
+	}
+	var tnames []string
+	hasNBSP, hasFn12 := false, false
+	for _, tl := range doc.Tools {
+		name, desc := tl.Name, tl.Description
+		if tl.Function != nil {
+			if tl.Function.Name != "" {
+				name = tl.Function.Name
+			}
+			if tl.Function.Description != "" {
+				desc = tl.Function.Description
+			}
+		}
+		if name != "" {
+			tnames = append(tnames, name)
+			if isFn12Hex(name) {
+				hasFn12 = true
+			}
+		}
+		if strings.ContainsRune(desc, '\u00a0') {
+			hasNBSP = true
+		}
+	}
+	tools = fmt.Sprintf("%d(nbsp=%t,fn12=%t", len(doc.Tools), hasNBSP, hasFn12)
+	if len(tnames) > 0 {
+		tools += ",names=" + clipRunes(strings.Join(tnames, ","), 300)
+	}
+	tools += ")"
+	return model, msgs, maxTok, tools
+}
+
+func isFn12Hex(name string) bool {
+	if len(name) != 15 || !strings.EqualFold(name[:3], "fn_") {
+		return false
+	}
+	for i := 3; i < 15; i++ {
+		c := name[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 // errorKeys are the fields any error an API answers carries, in its own

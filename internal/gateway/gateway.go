@@ -10244,7 +10244,7 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		res, err = dict.after(req, res, err, again)
 	}
 	if err == nil && res.StatusCode >= 400 && provider.OpenCodeURL(req.URL.String()) {
-		logOpenCodeRefusal(p, req, res.StatusCode)
+		logOpenCodeRefusal(p, req, res, body)
 	}
 	if err == nil && to == provider.Anthropic {
 		// a vendor that takes the key in x-api-key or Authorization

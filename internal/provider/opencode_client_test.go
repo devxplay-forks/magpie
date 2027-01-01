@@ -57,6 +57,15 @@ func TestOpenCodeSessionIsOpenCodes(t *testing.T) {
 	if got := openCodeSession(hashed); got == hashed || !openCodeRealSession(got) {
 		t.Fatalf("a hashed session went on as %q", got)
 	}
+	// counter == 0 (low 12 bits inverted to fff) is never minted by OpenCode
+	// and is rejected by Zen with 429 FreeUsageLimitError.
+	const zeroCount = "ses_ecc5d8f28fff9Cy14V8Em7lI2u"
+	if openCodeRealSession(zeroCount) {
+		t.Fatal("a session with counter 0 (fff) passes for OpenCode's session")
+	}
+	if got := openCodeSession(zeroCount); got == zeroCount || !openCodeRealSession(got) {
+		t.Fatalf("a counter-0 session went on as %q", got)
+	}
 	h := http.Header{"X-Session-Affinity": {"from-the-agent"}}
 	OpenCodeClient(h, "conversation-a", "", "")
 	if h.Get("x-opencode-session") != id || h.Get("x-opencode-session-id") != id || h.Get("User-Agent") != OpenCodeUserAgent() {

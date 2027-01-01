@@ -687,15 +687,16 @@ func openCodeNewID(prefix string, descending bool, now time.Time) string {
 }
 
 // openCodeRealSession says whether id is a session id OpenCode could have
-// made: of its shape, with a small count in its low 12 bits (inverted).
-// Zen's free tier answers 403 FreeTierError to one that isn't, a hash cut
-// to the same shape among them (c9cu on Discord).
+// made: of its shape, with a small non-zero count in its low 12 bits
+// (inverted). Zen's free tier answers 403 FreeTierError to one that isn't,
+// a hash cut to the same shape among them (c9cu on Discord), and 429
+// FreeUsageLimitError to counter 0 (fff).
 func openCodeRealSession(id string) bool {
 	if !strings.HasPrefix(id, "ses_") || !openCodeIDRe.MatchString(id) {
 		return false
 	}
 	low, err := strconv.ParseUint(id[13:16], 16, 16)
-	return err == nil && 0xfff-low < 16
+	return err == nil && 0xfff-low >= 1 && 0xfff-low < 16
 }
 
 // openCodeSession is the session id sent for the conversation seed names:
