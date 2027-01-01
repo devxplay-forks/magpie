@@ -108,7 +108,7 @@ function Initialize-Dirs {
 function Get-WebKey {
     if (-not (Test-Installed)) { return '' }
     $raw = (Invoke-NssmRaw get $Service AppEnvironmentExtra).Output
-    $m = [regex]::Match($raw, 'MAGPIE_WEB_KEY=([A-Za-z0-9._~\-]+)')
+    $m = [regex]::Match($raw, '(?m)^MAGPIE_WEB_KEY=([A-Za-z0-9._~\-]+)\r?$')
     if ($m.Success) { return $m.Groups[1].Value }
     return ''
 }
@@ -120,9 +120,21 @@ function New-WebKey { return [guid]::NewGuid().ToString('N') }
 # the same default that script falls back to.
 $DefaultWebKey = 'magpie-web-admin-secret-key-1234'
 
+function Test-WebKeyFormat {
+    param([string]$Key)
+    return ($Key.Length -ge 16) -and ($Key -cmatch '^[A-Za-z0-9._~\-]+$')
+}
+
 function Resolve-WebKey {
     if ($env:MAGPIE_WEB_KEY) {
+        if (-not (Test-WebKeyFormat $env:MAGPIE_WEB_KEY)) {
+            throw 'MAGPIE_WEB_KEY must be at least 16 characters of letters, digits, - . _ ~'
+        }
         return [pscustomobject]@{ Key = $env:MAGPIE_WEB_KEY; From = 'MAGPIE_WEB_KEY in this shell' }
+    }
+    $existing = Get-WebKey
+    if ($existing -and (Test-WebKeyFormat $existing)) {
+        return [pscustomobject]@{ Key = $existing; From = 'the existing service key' }
     }
     return [pscustomobject]@{ Key = $DefaultWebKey; From = 'the default key' }
 }
@@ -161,9 +173,8 @@ function Initialize-Service {
     Set-ServiceEnv 'HOME' $env:USERPROFILE
     Set-ServiceEnv 'USERPROFILE' $env:USERPROFILE
     Set-ServiceEnv 'NO_PROXY' '*'
-    Set-ServiceEnv 'no_proxy' '*'
     if (-not $UseProxy) {
-        foreach ($v in @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')) {
+        foreach ($v in @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY')) {
             Set-ServiceEnv $v ''
         }
     }
@@ -234,24 +245,88 @@ function Start-Magpie {
     throw 'the service did not reach SERVICE_RUNNING'
 }
 
-# Wait-Healthy asks the gateway, through magpie's own healthcheck, whether the
-# new build actually serves. A build that starts but cannot serve is a failure.
-function Wait-Healthy {
-    $exe = Join-Path $InstallDir $ExeName
-    for ($i = 0; $i -lt 30; $i++) {
-        & $exe healthcheck 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) { return $true }
-        Start-Sleep -Seconds 1
+# Get-LiveWebKeyFromLog reads the latest k= link printed by magpie web in service.log.
+function Get-LiveWebKeyFromLog {
+    $log = Join-Path $LogDir 'service.log'
+    if (-not (Test-Path $log)) { return '' }
+    $raw = Get-Content $log -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+    if (-not $raw) { return '' }
+    $keyMatches = [regex]::Matches($raw, 'magpie web on https?://[^/\s]+/\?k=([A-Za-z0-9._~\-]+)')
+    if ($keyMatches.Count -eq 0) { return '' }
+    return $keyMatches[$keyMatches.Count - 1].Groups[1].Value
+}
+
+# Get-WebKeyStatus probes the local web UI with Key without following redirects.
+# Returns 303 when accepted, 401 when rejected, or $null when not listening yet.
+function Get-WebKeyStatus {
+    param([string]$Key)
+    if (-not $Key) { return $null }
+    $port = ($WebAddr -split ':')[-1]
+    $url = 'http://127.0.0.1:' + $port + '/?k=' + [uri]::EscapeDataString($Key)
+    $req = [System.Net.HttpWebRequest]::Create($url)
+    $req.Method = 'GET'
+    $req.AllowAutoRedirect = $false
+    $req.Timeout = 2000
+    try {
+        $resp = $req.GetResponse()
+        try { return [int]$resp.StatusCode } finally { $resp.Close() }
+    } catch [System.Net.WebException] {
+        if ($_.Exception.Response) {
+            try { return [int]$_.Exception.Response.StatusCode } finally { $_.Exception.Response.Close() }
+        }
+        return $null
     }
-    return $false
+}
+
+# Wait-Healthy asks both the gateway healthcheck and the local web UI whether
+# the service is serving with ExpectedKey. Returns 'OK', 'KEY_MISMATCH', or 'UNHEALTHY'.
+function Wait-Healthy {
+    param([string]$ExpectedKey = '')
+    $exe = Join-Path $InstallDir $ExeName
+    $prevAddr = $env:MAGPIE_ADDR
+    $env:MAGPIE_ADDR = $GatewayAddr
+    try {
+        for ($i = 0; $i -lt 30; $i++) {
+            & $exe healthcheck 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                if (-not $ExpectedKey) { return 'OK' }
+                $code = Get-WebKeyStatus -Key $ExpectedKey
+                if ($code -eq 303) { return 'OK' }
+                if ($code -eq 401) { return 'KEY_MISMATCH' }
+            }
+            Start-Sleep -Seconds 1
+        }
+        return 'UNHEALTHY'
+    } finally {
+        if ($null -eq $prevAddr) {
+            Remove-Item Env:MAGPIE_ADDR -ErrorAction SilentlyContinue
+        } else {
+            $env:MAGPIE_ADDR = $prevAddr
+        }
+    }
+}
+
+function Start-AndVerify {
+    param([string]$ExpectedKey = '')
+    Start-Magpie
+    $status = Wait-Healthy -ExpectedKey $ExpectedKey
+    if ($status -eq 'KEY_MISMATCH') {
+        Write-Warning 'magpie started without its configured MAGPIE_WEB_KEY; restarting service once...'
+        Stop-Magpie
+        Start-Magpie
+        $status = Wait-Healthy -ExpectedKey $ExpectedKey
+    }
+    return $status
 }
 
 function Show-Status {
     param([string]$KeyFrom = '')
     $key = Get-WebKey
     $port = ($WebAddr -split ':')[-1]
+    $gwPort = ($GatewayAddr -split ':')[-1]
+    $state = Get-ServiceState
     Write-Host ('service    ' + $Service)
-    Write-Host ('state      ' + (Get-ServiceState))
+    Write-Host ('state      ' + $state)
     Write-Host ('exe        ' + (Join-Path $InstallDir $ExeName))
     Write-Host ('logs       ' + $LogDir)
     if ($key) {
@@ -259,9 +334,20 @@ function Show-Status {
         if ($KeyFrom) { $from = '  (' + $KeyFrom + ')' }
         Write-Host ('page       http://127.0.0.1:' + $port + '/?k=' + $key)
         Write-Host ('login key  ' + $key + $from)
-        Write-Host ('gateway    http://127.0.0.1:3425/v1')
+        Write-Host ('gateway    http://127.0.0.1:' + $gwPort + '/v1')
         Write-Host ('key change $env:MAGPIE_WEB_KEY=''<16+ chars>''; .\service.ps1')
         Write-Host ('           cmd: set MAGPIE_WEB_KEY=<16+ chars>  then  .\service.ps1')
+        if ($state -match 'RUNNING') {
+            $code = Get-WebKeyStatus -Key $key
+            if ($code -eq 401) {
+                $liveKey = Get-LiveWebKeyFromLog
+                if ($liveKey -and ($liveKey -ne $key)) {
+                    Write-Warning ('live web key mismatch: the running process uses ' + $liveKey + ' instead of ' + $key + '. Run .\service.ps1 restart to apply the configured key.')
+                } else {
+                    Write-Warning 'live web key mismatch: the running process rejected the configured MAGPIE_WEB_KEY. Run .\service.ps1 restart.'
+                }
+            }
+        }
     } else {
         Write-Host 'page       (no key yet: run .\service.ps1 key)'
     }
@@ -279,12 +365,12 @@ function Deploy {
     Stop-Magpie
     Trim-Log
     Swap-Exe
-    Start-Magpie
+    $health = Start-AndVerify -ExpectedKey $resolved.Key
 
-    if (-not (Wait-Healthy)) {
+    if ($health -eq 'UNHEALTHY') {
         Write-Warning ('the gateway did not answer. The previous build is at ' + (Join-Path $InstallDir $OldName))
-        Show-Status -KeyFrom $resolved.From
-        return
+    } elseif ($health -eq 'KEY_MISMATCH') {
+        Write-Warning 'the running web UI rejected the configured MAGPIE_WEB_KEY even after a restart.'
     }
     Show-Status -KeyFrom $resolved.From
 }
@@ -293,14 +379,22 @@ switch ($Command) {
     'deploy' { Deploy }
     'status' { Show-Status }
     'logs' { Get-Content (Join-Path $LogDir 'service-err.log') -Tail 40 -Wait }
-    'restart' { Stop-Magpie; Start-Magpie; Show-Status }
+    'restart' {
+        Stop-Magpie
+        $null = Start-AndVerify -ExpectedKey (Get-WebKey)
+        Show-Status
+    }
     'stop' { Stop-Magpie; Write-Host 'stopped' }
-    'start' { Start-Magpie; Show-Status }
+    'start' {
+        $null = Start-AndVerify -ExpectedKey (Get-WebKey)
+        Show-Status
+    }
     'key' {
         if (-not (Test-Installed)) { throw 'the service is not installed: run .\service.ps1 first' }
-        Initialize-Service -Key (New-WebKey)
+        $newKey = New-WebKey
+        Initialize-Service -Key $newKey
         Stop-Magpie
-        Start-Magpie
+        $null = Start-AndVerify -ExpectedKey $newKey
         Show-Status -KeyFrom 'a new random key'
     }
     'uninstall' {
